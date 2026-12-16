@@ -11,6 +11,9 @@ NVIDIA's DLSS only works inside games, because it needs hidden data that a game 
 
 It does not need an NVIDIA card. It runs on the processor, so it is slow but works everywhere (see Limits).
 
+<img width="938" height="606" alt="ff3" src="https://github.com/user-attachments/assets/88612a00-09ed-432c-9f7e-e7fcd61997d0" />
+Note: This is the video used as an example in [SayScript.](https://github.com/RealHumanBeing123/SayScript)
+
 ## What it does
 
 - **A queue.** Add many videos (or drop them on the window), choose one set of settings, press Start. They are made one after another.
