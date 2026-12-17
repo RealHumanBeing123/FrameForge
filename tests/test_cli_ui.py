@@ -43,7 +43,9 @@ def pick(combo, want):
     raise AssertionError(f"{want} not offered: {[combo.itemData(i) for i in range(combo.count())]}")
 
 
-def window(tag):
+def window(tag, startup_check=False):
+    if not startup_check:
+        ui.QTimer.singleShot = staticmethod(lambda *a, **k: None)           # no automatic graphics-card check at start (the tests do it themselves)
     w = ui.MainWindow()
     w.settings = QSettings(f"{os.environ['FRAMEFORGE_HOME']}/s{tag}.ini", QSettings.Format.IniFormat)
     w.size.setCurrentIndex(0)
@@ -98,4 +100,27 @@ def test_preview_and_stop(app, pan_video, monkeypatch):
     w.table.selectRow(0)
     w.preview()
     spin(app, lambda: w.cmp.after is not None)
+    w.close()
+
+
+def test_graphics_card_panel_and_estimates(app, pan_video, monkeypatch):
+    from frameforge import device, models
+    ui.QMessageBox.exec = lambda self: 0                                     # the report pop-up
+    monkeypatch.setattr(models, "present_enlargers", lambda: [models.BY_KEY["anime-fast"]])
+    monkeypatch.setattr(models, "rife_present", lambda: False)
+    w = window("5")
+    w.add([pan_video])
+    w.model.setCurrentIndex(w.model.findData("anime-fast"))
+    w.size.setCurrentIndex(1)                                                # 2 times bigger
+    assert "to make" not in w.table.item(0, 2).text()                        # nothing measured yet, so no time is promised
+    pick(w.dev, "nvidia")                                                    # this computer has no NVIDIA support installed
+    spin(app, lambda: w.dev_worker is None)
+    assert "install_gpu_nvidia.bat" in w.dev_info.text() and "the processor" in w.dev_info.text()
+    pick(w.dev, "auto")
+    spin(app, lambda: w.dev_worker is None)
+    w.b_test.click()                                                         # the full test, with the report
+    spin(app, lambda: w.dev_worker is None and w.b_test.isEnabled())
+    assert "AI will run on: the processor" in w.dev_info.text()
+    assert "to make" in w.table.item(0, 2).text()                            # estimate from the measured speed
+    assert w.make_job(w.items[0], "x.mp4").device == "auto"
     w.close()

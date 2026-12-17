@@ -13,6 +13,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
+    from frameforge import device, models
+    device.reset()
+    models._cache.clear()
     monkeypatch.setenv("FRAMEFORGE_HOME", str(tmp_path / "home"))
 
 

@@ -1,0 +1,2 @@
+# Windows batch files must have Windows line endings (labels and goto break otherwise), also in GitHub zip downloads
+*.bat text eol=crlf

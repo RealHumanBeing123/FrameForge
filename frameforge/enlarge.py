@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from . import models
+from . import device, models
 
 TILE = 256            # the AI sees the picture in square pieces of this size...
 PAD = 16              # ...plus this much extra border on every side (thrown away afterwards, so no seams show)
@@ -50,15 +50,53 @@ def enlarge(bgr, scale=4, model="general", progress=None, cancel=None):
     return big
 
 
+GPU_TILE = 512              # a graphics card is fastest with big pieces...
+GPU_TILE_HEAVY = 192        # ...except for the large cartoon model, which needs much more memory per piece
+GPU_WHOLE_PIXELS = 500_000
+
+
+def tile_config(model):
+    """(tile size, 'do the whole picture at once up to this many pixels') for the device in use."""
+    if not device.current().is_gpu:
+        return TILE, WHOLE_PIXELS
+    heavy = model == "anime-best"
+    f = device.tile_factor()
+    tile = max(device.MIN_TILE, int(((GPU_TILE_HEAVY if heavy else GPU_TILE) * f) // 16 * 16))
+    return tile, (0 if heavy else int(GPU_WHOLE_PIXELS * f))
+
+
+def _mirror(idx, n):
+    """Picture positions outside 0..n-1 are mirrored back in (like numpy's 'reflect'), on every side."""
+    if n == 1:
+        return np.zeros_like(idx)
+    period = 2 * (n - 1)
+    idx = np.abs(idx) % period
+    return np.where(idx >= n, period - idx, idx)
+
+
 def _enlarge4(bgr, model, progress, cancel):
-    """Four times bigger, piece by piece."""
+    """Four times bigger, piece by piece. If a graphics card runs out of memory the pieces get smaller and it starts again."""
+    for _ in range(8):
+        try:
+            return _enlarge4_once(bgr, model, progress, cancel)
+        except device.GpuMemory:
+            device.shrink_tiles()
+    return _enlarge4_once(bgr, model, progress, cancel)
+
+
+def _enlarge4_once(bgr, model, progress, cancel):
     h, w = bgr.shape[:2]
+    TILE, WHOLE_PIXELS = tile_config(model)
     S = models.NATIVE_SCALE
     rgb = np.ascontiguousarray(bgr[:, :, ::-1]).astype(np.float32) / 255.0
     if h * w <= WHOLE_PIXELS:
         if cancel and cancel():
             raise Cancelled()
-        res = models.run_enlarger(model, np.ascontiguousarray(rgb.transpose(2, 0, 1)))
+        # mirror the edges like the tile path does, so the result is the same whichever way the picture is processed
+        mode = "reflect" if min(h, w) > PAD else "edge"
+        padded = np.pad(rgb, ((PAD, PAD), (PAD, PAD), (0, 0)), mode=mode)
+        res = models.run_enlarger(model, np.ascontiguousarray(padded.transpose(2, 0, 1)))
+        res = res[:, PAD * S:(PAD + h) * S, PAD * S:(PAD + w) * S]
         if progress:
             progress(1.0)
         return (np.clip(res.transpose(1, 2, 0)[:, :, ::-1], 0, 1) * 255 + 0.5).astype(np.uint8)
@@ -71,10 +109,8 @@ def _enlarge4(bgr, model, progress, cancel):
             raise Cancelled()
         y0, x0 = y - PAD, x - PAD
         # always hand the AI a piece of the same size (edges are mirrored): faster and no re-planning each time
-        ys = np.clip(np.arange(y0, y0 + side), 0, None)
-        xs = np.clip(np.arange(x0, x0 + side), 0, None)
-        ys = np.where(ys >= h, 2 * (h - 1) - ys, ys).clip(0, h - 1)
-        xs = np.where(xs >= w, 2 * (w - 1) - xs, xs).clip(0, w - 1)
+        ys = _mirror(np.arange(y0, y0 + side), h)
+        xs = _mirror(np.arange(x0, x0 + side), w)
         piece = np.ascontiguousarray(rgb[np.ix_(ys, xs)].transpose(2, 0, 1))
         res = models.run_enlarger(model, piece)                          # [3, side*S, side*S]
         th, tw = min(TILE, h - y), min(TILE, w - x)

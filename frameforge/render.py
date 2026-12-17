@@ -1,6 +1,8 @@
 """The render engine: read a video, make it bigger and/or raise its frame rate, write a new video with the sound."""
 import io
 import os
+import queue
+import threading
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -11,13 +13,14 @@ import cv2
 import numpy as np
 from av.video.reformatter import ColorRange, Colorspace
 
-from . import enlarge, models
+from . import device, enlarge, models
 from .enlarge import Cancelled
 
 COPY_AUDIO_MP4 = {"aac", "mp3", "ac3", "eac3", "alac"}      # fit into .mp4 untouched; anything else is converted to AAC (.mkv takes everything)
 CUT_CORR = 0.6
 CUT_LEVEL = 0.22
 MAX_FPS = 240
+PIPE_DEPTH = 5                                                # pictures waiting between decoding, AI and encoding
 SNAP = 0.04                                                   # an output picture this close (0..1) to a real one just uses the real one
 
 CRF_X264 = {"high": 16, "good": 20, "small": 24}
@@ -52,6 +55,7 @@ class Job:
     quality: str = "good"                 # high / good / small
     start: float = 0.0
     limit: Optional[float] = None         # only render this many seconds (to test the settings)
+    device: str = "auto"                  # where the AI runs: auto / nvidia / amd / cpu (see device.py)
 
 
 @dataclass
@@ -161,6 +165,26 @@ def plan(info, job):
     return Plan(ow, oh, oh / info.height, out_fps, scale > 1.0 + 1e-6, float(out_fps) > info.fps * 1.05, n)
 
 
+def estimate_seconds(info, pl, job):
+    """A rough time for the whole job from the measured speed of the AI on this computer, or None when nothing was measured yet."""
+    cal = device.calibration()
+    if not cal:
+        return None
+    per_ai = 0.0
+    if pl.ai_enlarge:
+        r = cal["enl"].get(job.model)
+        if r is None:
+            return None
+        per_ai += r * info.width * info.height / 1e6
+    if pl.ai_frames:
+        if not cal.get("rife"):
+            return None
+        padded = ((info.width + 63) // 64 * 64) * ((info.height + 63) // 64 * 64) / 1e6
+        per_ai += cal["rife"] * padded * max(0.0, 1.0 - info.fps / float(pl.out_fps))      # only the invented pictures go through RIFE
+    per_other = 0.003 + 0.03 * pl.out_w * pl.out_h / 2_073_600                               # decoding, resizing and encoding overlap with the AI
+    return max(per_ai, per_other) * pl.out_frames
+
+
 # ------------------------------------------------------------------------------------ AI frames
 def _tiny(x):
     return cv2.GaussianBlur(cv2.cvtColor(cv2.resize(x, (64, 36), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 1.0)
@@ -250,6 +274,7 @@ def render(job, progress=None, cancel=None):
     """Writes job.dst. progress(done_frames, total_frames, seconds_left_or_None). Returns (frames_written, encoder_name)."""
     info = probe(job.src)
     pl = plan(info, job)
+    device.use(job.device)
     container = "matroska" if str(job.dst).lower().endswith(".mkv") else "mp4"
     enc_name = choose_encoder(job.codec, job.hardware, job.quality)
     out_fps = pl.out_fps
@@ -290,36 +315,105 @@ def render(job, progress=None, cancel=None):
         def finish_picture(img):
             """Bigger (AI) or just resized to the final size."""
             if pl.ai_enlarge:
-                key = id(img)
-                if st["up_key"] == key:
-                    return st["up"]
-                big = enlarge.enlarge(img, min(4.0, pl.scale), job.model, None, cancel)
-                st["up_key"], st["up"] = key, big
-                img = big
+                img = enlarge.enlarge(img, min(4.0, pl.scale), job.model, None, cancel)
             if img.shape[1] != pl.out_w or img.shape[0] != pl.out_h:
                 img = cv2.resize(img, (pl.out_w, pl.out_h), interpolation=cv2.INTER_AREA if img.shape[1] > pl.out_w else cv2.INTER_CUBIC)
             return img
 
-        def write(img):
+        # ---- three stages that work at the same time: [decode + timeline] -> [AI] -> [encode + write]
+        mux_lock = threading.Lock()                       # the file writer is not thread-safe
+        stop = threading.Event()
+        errors = []
+        q_ai = queue.Queue(maxsize=PIPE_DEPTH)
+        q_enc = queue.Queue(maxsize=PIPE_DEPTH)
+
+        def put(q, item):
+            while not stop.is_set():
+                try:
+                    q.put(item, timeout=0.2)
+                    return
+                except queue.Full:
+                    pass
+            raise errors[0] if errors else Cancelled()
+
+        def get(q):
+            while True:
+                try:
+                    return q.get(timeout=0.2)
+                except queue.Empty:
+                    if stop.is_set():
+                        raise errors[0] if errors else Cancelled()
+
+        def ai_stage():
+            last_in = last_out = None
+            while True:
+                item = get(q_ai)
+                if item is None:
+                    put(q_enc, None)
+                    return
+                kind, a, b, u, m, r = item
+                if cancel and cancel():
+                    raise Cancelled()
+                if kind == "real":
+                    if last_in is not a:                    # the same real picture used again (e.g. a held last picture): enlarge it only once
+                        last_in, last_out = a, finish_picture(a)
+                    img = last_out
+                else:
+                    img = finish_picture(interpolate(a, b, u))
+                put(q_enc, (img, m, r))
+
+        def enc_stage():
+            while True:
+                item = get(q_enc)
+                if item is None:
+                    return
+                img, m, r = item
+                if cancel and cancel():
+                    raise Cancelled()
+                if not st["tagged"]:
+                    cc = venc.codec_context
+                    cc.colorspace = 1 if m == Colorspace.ITU709 else 6
+                    cc.color_range = 2 if r == ColorRange.JPEG else 1
+                    st["tagged"] = True
+                f = av.VideoFrame.from_ndarray(np.ascontiguousarray(img), format="bgr24").reformat(format="yuv420p", dst_colorspace=m, dst_color_range=r)
+                f.pts = st["n"]
+                f.time_base = 1 / out_fps
+                pk = venc.encode(f)
+                with mux_lock:
+                    for p in pk:
+                        out.mux(p)
+                st["n"] += 1
+                now = time.time()
+                if st["n"] == 1:
+                    st["t_first"] = now                    # the first picture includes start-up work (loading the AI): not counted in the speed
+                if progress:
+                    eta = (now - st["t_first"]) / (st["n"] - 1) * (total - st["n"]) if st["n"] >= 3 else None
+                    progress(min(st["n"], total), total, eta)
+
+        def guard(fn):
+            def go():
+                try:
+                    fn()
+                except BaseException as e:
+                    errors.append(e)
+                    stop.set()
+            return go
+
+        workers = [threading.Thread(target=guard(ai_stage), daemon=True), threading.Thread(target=guard(enc_stage), daemon=True)]
+
+        def check():
+            if errors:
+                raise errors[0]
             if cancel and cancel():
                 raise Cancelled()
-            img = finish_picture(img)
-            m, r = st["matrix"], st["range"]
-            if not st["tagged"]:
-                cc = venc.codec_context
-                cc.colorspace = 1 if m == Colorspace.ITU709 else 6
-                cc.color_range = 2 if r == ColorRange.JPEG else 1
-                st["tagged"] = True
-            f = av.VideoFrame.from_ndarray(np.ascontiguousarray(img), format="bgr24").reformat(format="yuv420p", dst_colorspace=m, dst_color_range=r)
-            f.pts = st["n"]
-            f.time_base = 1 / out_fps
-            for p in venc.encode(f):
-                out.mux(p)
-            st["n"] += 1
-            if progress:
-                el = time.time() - st["t0"]
-                eta = el / st["n"] * (total - st["n"]) if st["n"] >= 2 else None
-                progress(min(st["n"], total), total, eta)
+
+        sched = {"n": 0}
+
+        def submit(desc):
+            check()
+            kind, a, b, u = desc
+            put(q_ai, (kind, a, b, u, st["matrix"], st["range"]))
+            sched["n"] += 1
 
         def T(j):
             return t_begin + j / f_out
@@ -330,14 +424,14 @@ def render(job, progress=None, cancel=None):
             tc, b = cur
             u = (t - tp) / max(tc - tp, 1e-9)
             if u <= SNAP:
-                return a
+                return ("real", a, None, 0.0)
             if u >= 1 - SNAP:
-                return b
+                return ("real", b, None, 0.0)
             if not use_ai_frames:
-                return a if u < 0.5 else b                 # lowering or keeping the rate: just take the nearest real picture
+                return ("real", a if u < 0.5 else b, None, 0.0)         # lowering or keeping the rate: just take the nearest real picture
             if is_cut(a, b):
-                return a if u < 0.5 else b                 # a scene cut: hold, never morph two different shots
-            return interpolate(a, b, u)
+                return ("real", a if u < 0.5 else b, None, 0.0)         # a scene cut: hold, never morph two different shots
+            return ("mix", a, b, u)                                      # the AI makes this one
 
         prev = None
         last_t = None
@@ -349,6 +443,8 @@ def render(job, progress=None, cancel=None):
                 pass
         streams = [vs] + ([ain] if ain is not None else [])
         idx = 0
+        for w in workers:
+            w.start()
         for packet in inp.demux(*streams):
             if packet.stream is not vs:
                 if aout is None or packet.dts is None:
@@ -360,13 +456,15 @@ def render(job, progress=None, cancel=None):
                     packet.pts -= a_off
                     packet.dts -= a_off
                     packet.stream = aout
-                    out.mux(packet)
+                    with mux_lock:
+                        out.mux(packet)
                 else:
                     for af in packet.decode():
                         af.pts = None
                         for rf in resampler.resample(af):
                             for p in aout.encode(rf):
-                                out.mux(p)
+                                with mux_lock:
+                                    out.mux(p)
                 continue
             for fr in packet.decode():
                 t = float(fr.pts * vs.time_base) if fr.pts is not None else idx / info.fps
@@ -384,21 +482,25 @@ def render(job, progress=None, cancel=None):
                 if cur[0] < t_begin:                           # frames before the wanted start: only remember the latest
                     prev = cur
                     continue
-                j = st["n"]
+                j = sched["n"]
                 while T(j) < cur[0] - 1e-6 and (t_stop is None or T(j) < t_stop - 1e-9):
-                    write(pick(prev, cur, T(j)))
-                    j = st["n"]
+                    submit(pick(prev, cur, T(j)))
+                    j = sched["n"]
                 prev = cur
                 last_t = cur[0]
-                if t_stop is not None and T(st["n"]) >= t_stop - 1e-9:
+                if t_stop is not None and T(sched["n"]) >= t_stop - 1e-9:
                     done = True
                     break
             if done:
                 break
         if prev is not None:                                    # the tail: hold the last real picture for one more picture length
             end = (last_t or 0) + 1.0 / max(info.fps, 1e-6)
-            while T(st["n"]) < end - 1e-6 and (t_stop is None or T(st["n"]) < t_stop - 1e-9):
-                write(prev[1])
+            while T(sched["n"]) < end - 1e-6 and (t_stop is None or T(sched["n"]) < t_stop - 1e-9):
+                submit(("real", prev[1], None, 0.0))
+        put(q_ai, None)                                         # no more pictures: let the AI and encoder stages finish
+        for w in workers:
+            w.join()
+        check()
         for p in venc.encode():
             out.mux(p)
         if resampler is not None:
@@ -412,6 +514,13 @@ def render(job, progress=None, cancel=None):
         os.replace(tmp, job.dst)
         return st["n"], enc_name
     except BaseException:
+        try:
+            stop.set()
+            for w in workers:
+                if w.is_alive():
+                    w.join(timeout=10)
+        except NameError:
+            pass
         for c in (out, inp):
             try:
                 c.close()

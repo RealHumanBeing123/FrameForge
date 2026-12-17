@@ -8,7 +8,7 @@ import sys
 
 import av
 
-from . import enlarge, models, render
+from . import device, enlarge, models, render
 
 MODEL_KEYS = [m.key for m in models.ENLARGERS]
 
@@ -25,7 +25,9 @@ def out_name(src, outdir, tag, ext, taken=()):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="frameforge", description="Make videos bigger and sharper and raise their frame rate.")
-    ap.add_argument("files", nargs="+")
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--device", default="auto", choices=device.KINDS, help="where the AI runs: auto, nvidia (CUDA), amd (DirectX 12 / ROCm), cpu")
+    ap.add_argument("--check-gpu", action="store_true", help="test the graphics card(s), print a report and exit")
     ap.add_argument("-o", "--outdir", default=None, help="folder for the new videos (default: next to each original)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--height", type=int, help="output height in pixels, e.g. 1080 or 2160")
@@ -41,6 +43,12 @@ def main(argv=None):
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--seconds", type=float, default=None, help="only render this many seconds (to test the settings)")
     a = ap.parse_args(argv)
+    if a.check_gpu:
+        b, lines = device.test_cards(a.device)
+        print("\n".join(device.diagnose() + [""] + lines))
+        return 0 if b.is_gpu or a.device == "cpu" else 1
+    if not a.files:
+        ap.error("give at least one video file (or use --check-gpu)")
     taken = []
     try:
         for src in a.files:
@@ -52,9 +60,13 @@ def main(argv=None):
             dst = out_name(src, outdir, "ff" + ("_try" if a.seconds else ""), a.container, taken)
             taken.append(dst)
             job = render.Job(src, dst, height=a.height, scale=a.scale, model=a.model, fps=a.fps, fps_factor=a.fps_factor, codec=a.codec,
-                             hardware=not a.cpu_encoder, quality=a.quality, start=a.start, limit=a.seconds)
+                             hardware=not a.cpu_encoder, quality=a.quality, start=a.start, limit=a.seconds, device=a.device)
+            device.use(a.device)
+            print(f"AI runs on: {device.current().describe()}")
             n, enc = render.render(job, lambda d, t, eta: print(f"\r{os.path.basename(src)}: {d}/{t} pictures" + (f", about {eta / 60:.1f} min left" if eta else "") + "   ", end="", flush=True))
             print(f"\nSaved {dst} ({n} pictures, encoder {enc})")
+            for note in device.pop_notes():
+                print("Note:", note)
     except (enlarge.TooBig, ValueError, FileNotFoundError, av.error.FFmpegError) as e:
         print("\nError:", e, file=sys.stderr)
         return 2

@@ -1,10 +1,10 @@
 """The AI models FrameForge uses. All of them are inside the program's data folder, so nothing is downloaded."""
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
+
+from . import device
 
 DATA = Path(__file__).resolve().parent / "data"
 
@@ -42,31 +42,11 @@ def rife_present():
 
 
 _cache = {}
-_prefs = {"gpu": False}
 
 
 def available_gpu():
-    return "DmlExecutionProvider" in ort.get_available_providers()
-
-
-def set_use_gpu(on):
-    """Experimental. Uses the graphics card through DirectML when the 'onnxruntime-directml' package is installed."""
-    on = bool(on) and available_gpu()
-    if on != _prefs["gpu"]:
-        _prefs["gpu"] = on
-        _cache.clear()
-    return on
-
-
-def _make(path):
-    so = ort.SessionOptions()
-    so.log_severity_level = 3
-    if _prefs["gpu"]:
-        try:
-            return ort.InferenceSession(str(path), so, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
-        except Exception:
-            _prefs["gpu"] = False
-    return ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+    """True when graphics-card support (CUDA, DirectX 12, ...) is installed at all."""
+    return any(p in device._available() for p in (device.CUDA, device.DML, device.MIGRAPHX, device.ROCM))
 
 
 def session(file):
@@ -75,9 +55,11 @@ def session(file):
         extra = EXTRA_ZIP["rife"] if file == RIFE_FILE else next((EXTRA_ZIP[m.key] for m in ENLARGERS if m.file == file and m.key in EXTRA_ZIP), None)
         hint = f" It comes in the extra download {extra}: unzip that into the FrameForge folder (say yes to merging folders)." if extra else " Please unzip FrameForge again."
         raise FileNotFoundError(f"The AI file {file} is missing from {DATA}." + hint)
-    key = (file, _prefs["gpu"])
+    key = (file, device.current())
     if key not in _cache:
-        _cache[key] = _make(p)
+        _cache[key] = device.make_session(p)
+        # make_session may have switched to the processor: remember the session under the backend that is really in use
+        _cache[(file, device.current())] = _cache[key]
     return _cache[key]
 
 
@@ -90,12 +72,20 @@ def rife_session():
 
 
 def run_enlarger(key, rgb01):
-    """rgb01: float32 [3,H,W] in 0..1 -> float32 [3,4H,4W]. The tile size should stay the same between calls."""
-    s = enlarger_session(key)
-    return s.run(None, {"input": rgb01[None]})[0][0]
+    """rgb01: float32 [3,H,W] in 0..1 -> float32 [3,4H,4W]. Raises device.GpuMemory when the graphics card is out of memory."""
+    return device.guarded(lambda: enlarger_session(key).run(None, {"input": rgb01[None]})[0][0])
 
 
 def run_rife(a_rgb01, b_rgb01, t):
     """Two float32 [3,H,W] pictures (H, W multiples of 64) and a time between them (0..1) -> float32 [3,H,W]."""
-    s = rife_session()
-    return s.run(None, {"img0": a_rgb01[None], "img1": b_rgb01[None], "timestep": np.array([t], np.float32)})[0][0]
+    feed = {"img0": a_rgb01[None], "img1": b_rgb01[None], "timestep": np.array([t], np.float32)}
+    try:
+        return device.guarded(lambda: rife_session().run(None, feed)[0][0])
+    except device.GpuMemory:
+        device.fall_back("The graphics card did not have enough memory for the frame-adding AI. That part was done on the processor.")
+        return rife_session().run(None, feed)[0][0]
+
+
+def calibrate():
+    """Measures the speed of the AI on the backend in use (a few seconds) and remembers it for time estimates."""
+    return device.calibrate(run_enlarger, run_rife, [m.key for m in present_enlargers()], rife_present())

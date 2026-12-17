@@ -14,3 +14,5 @@ The three Real-ESRGAN files were converted from the official `.pth` weights (git
 Libraries installed by `install_and_run.bat`: ONNX Runtime (MIT), PyAV (BSD; bundles FFmpeg libraries under LGPL/GPL terms, including libx264 which is GPL), OpenCV (Apache-2.0), Pillow (HPND), NumPy (BSD), PySide6 (LGPL-3.0).
 
 If you build and share `FrameForge.exe`, the GPL parts of the bundled FFmpeg/x264 apply to what you hand out (you must offer their source code). Using it yourself has no such duty.
+
+Graphics-card support (installed only by `install_gpu_*.bat`): ONNX Runtime GPU / DirectML (MIT); the NVIDIA CUDA, cuDNN and cuBLAS runtime libraries come from NVIDIA's own pip packages (`nvidia-*`) and are under NVIDIA's licence terms, not FrameForge's; `onnx` (Apache-2.0) and `onnxconverter-common` (MIT) are used to make the half-precision copy of a model on your computer.

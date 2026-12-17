@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView)
 
-from . import __version__, cli, enlarge, models, paths, render, theme
+from . import __version__, cli, device, enlarge, models, paths, render, theme
 
 ORG = "FrameForge"
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".ts", ".mts", ".m2ts")
@@ -104,6 +104,32 @@ class PreviewWorker(QThread):
             self.ready.emit(self.before, None, str(e))
 
 
+class DeviceWorker(QThread):
+    """Works out which graphics card to use and how fast it is (a few seconds to a minute), without freezing the window."""
+    done = Signal(object, object)           # report lines (or None), error text
+
+    def __init__(self, kind, full_test):
+        super().__init__()
+        self.kind, self.full_test = kind, full_test
+
+    def run(self):
+        try:
+            device.use(self.kind)
+            lines = None
+            if self.full_test:
+                b, lines = device.test_cards(self.kind)
+                lines = device.diagnose() + [""] + lines
+            else:
+                device.current()
+            models.calibrate()
+            if lines is not None:
+                lines.append("")
+                lines.append("Speed of the AI on this setup: " + ", ".join(f"{k}: {v:.1f} s per megapixel" for k, v in (device.calibration() or {}).get("enl", {}).items()))
+            self.done.emit(lines, "")
+        except Exception as e:
+            self.done.emit(None, str(e))
+
+
 class QueueWorker(QThread):
     row_status = Signal(int, str)
     row_progress = Signal(int, int, int, object)
@@ -126,7 +152,9 @@ class QueueWorker(QThread):
             self.row_status.emit(row, "Working…")
             try:
                 n, enc = render.render(job, lambda d, t, e, r=row: self.row_progress.emit(r, d, t, e), lambda: self._stop)
-                self.row_status.emit(row, f"Done ({enc})")
+                notes = device.pop_notes()
+                where = device.current().describe() if (job.height or job.scale > 1.0 or job.fps or job.fps_factor > 1.0) else ""
+                self.row_status.emit(row, f"Done ({enc}" + (f"; AI on {where}" if where and where != "the processor" else "") + ")" + ("  " + " ".join(notes) if notes else ""))
                 ok += 1
             except enlarge.Cancelled:
                 self.row_status.emit(row, "Stopped")
@@ -148,9 +176,13 @@ class MainWindow(QMainWindow):
         self.items = []                      # [{path, info, status}]
         self.worker = None
         self.pw = None
-        models.set_use_gpu(self.settings.value("gpu", False, bool))
+        self.dev_worker = None
+        self.dev_again = False
+        self.dev_again_full = False
+        device.use(self.settings.value("device", "auto"))
         self._build()
         self._menus()
+        QTimer.singleShot(400, lambda: self.check_device(False))
 
     # ------------------------------------------------------------------ layout
     def _build(self):
@@ -217,6 +249,22 @@ class MainWindow(QMainWindow):
         self.fps.currentIndexChanged.connect(self.changed)
         f.addRow("Frame rate:", self.fps)
         rv.addWidget(box)
+        box = QGroupBox("Speed: where the AI runs")
+        dv = QVBoxLayout(box)
+        self.dev = QComboBox()
+        for k in device.KINDS:
+            self.dev.addItem(device.KIND_LABELS[k], k)
+        self.dev.setCurrentIndex(max(0, self.dev.findData(device.wanted())))
+        self.dev.currentIndexChanged.connect(self.device_changed)
+        dv.addWidget(self.dev)
+        self.dev_info = QLabel("")
+        self.dev_info.setWordWrap(True)
+        dv.addWidget(self.dev_info)
+        self.b_test = QPushButton("Test my graphics card…")
+        self.b_test.setToolTip("Tries every graphics card, measures how fast it is and shows what is missing, if anything.")
+        self.b_test.clicked.connect(lambda: self.check_device(True))
+        dv.addWidget(self.b_test)
+        rv.addWidget(box)
         box = QGroupBox("Final render")
         f = QFormLayout(box)
         self.codec = QComboBox()
@@ -239,12 +287,6 @@ class MainWindow(QMainWindow):
         self.hw.setChecked(s.value("hw", True, bool))
         self.hw.setToolTip("NVIDIA, AMD or Intel encoders are tried and checked first. If they fail, the processor is used.")
         f.addRow(self.hw)
-        self.gpu = QCheckBox("Use the graphics card for the AI (experimental)")
-        self.gpu.setEnabled(models.available_gpu())
-        self.gpu.setChecked(models.available_gpu() and s.value("gpu", False, bool))
-        self.gpu.setToolTip("Needs the 'onnxruntime-directml' package (see README). Falls back to the processor if it does not work.")
-        self.gpu.toggled.connect(lambda on: (s.setValue("gpu", on), models.set_use_gpu(on)))
-        f.addRow(self.gpu)
         rv.addWidget(box)
         box = QGroupBox("Test first")
         f = QFormLayout(box)
@@ -381,7 +423,7 @@ class MainWindow(QMainWindow):
             start = min(self.t_start.value(), max(0.0, dur - self.t_len.value())) if dur else 0.0
             limit = self.t_len.value()
         return render.Job(it["path"], dst or "", model=self.model.currentData(), codec=self.codec.currentData(), hardware=self.hw.isChecked(),
-                          quality=self.quality.currentData(), start=start, limit=limit, **self.size_args(), **self.fps_args())
+                          quality=self.quality.currentData(), start=start, limit=limit, device=self.dev.currentData(), **self.size_args(), **self.fps_args())
 
     def changed(self, *_):
         s = self.settings
@@ -391,6 +433,49 @@ class MainWindow(QMainWindow):
         s.setValue("trial", self.trial.isChecked())
         self.refresh()
 
+    # ------------------------------------------------------------------ graphics card
+    def device_changed(self, *_):
+        kind = self.dev.currentData()
+        self.settings.setValue("device", kind)
+        device.use(kind)
+        self.check_device(False)
+        self.refresh()
+
+    def check_device(self, full):
+        if self.dev_worker is not None:
+            self.dev_again = True                      # run again when the current check ends (the choice may have changed)
+            self.dev_again_full = self.dev_again_full or full
+            return
+        self.dev_info.setText("Checking the graphics card…" if not full else "Testing… this can take up to a minute.")
+        self.b_test.setEnabled(False)
+        self.dev_worker = DeviceWorker(self.dev.currentData(), full)
+        self.dev_worker.done.connect(lambda lines, err, full=full: self.device_checked(lines, err, full))
+        self.dev_worker.start()
+
+    def device_checked(self, lines, err, full):
+        self.dev_worker = None
+        self.b_test.setEnabled(True)
+        if err:
+            self.dev_info.setText("The graphics card check failed: " + err)
+        else:
+            b = device.current()
+            txt = "AI will run on: " + b.describe() + "."
+            if not models.available_gpu():
+                txt += " (No graphics-card support is installed: run install_gpu_nvidia.bat for NVIDIA, or install_gpu_amd.bat for AMD / Intel, then start FrameForge again.)"
+            for n in device.pop_notes():
+                txt += "\n" + n
+            self.dev_info.setText(txt)
+            if full and lines:
+                box = QMessageBox(self)
+                box.setWindowTitle("Graphics card test")
+                box.setIcon(QMessageBox.Icon.Information)
+                box.setText("\n".join(lines))
+                box.exec()
+        self.refresh()
+        if self.dev_again:
+            again_full, self.dev_again, self.dev_again_full = self.dev_again_full, False, False
+            self.check_device(again_full)
+
     def describe(self, it):
         i = it["info"]
         now = f"{i.width} x {i.height}, {i.fps:.3g} fps, {fmt_time(i.duration) if i.duration else '?'}"
@@ -399,6 +484,9 @@ class MainWindow(QMainWindow):
             res = f"{p.out_w} x {p.out_h}, {float(p.out_fps):.3g} fps"
             if self.trial.isChecked():
                 res += f" (test piece, {self.t_len.value():g} s)"
+            est = render.estimate_seconds(i, p, self.make_job(it))
+            if est:
+                res += f"\nabout {fmt_time(est)} to make"
         except Exception as e:
             res = f"Can't do this one: {e}"
         return now, res
@@ -418,6 +506,7 @@ class MainWindow(QMainWindow):
                 cell.setToolTip(it["path"] if c == 0 else v)
                 if new:
                     self.table.setItem(r, c, cell)
+        self.table.resizeRowsToContents()
         for r in sel:
             if r < len(self.items):
                 self.table.selectRow(r)
@@ -531,11 +620,11 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(outdir))
 
     def closeEvent(self, e):
-        for w in (self.worker, self.pw):
+        for w in (self.worker, self.pw, self.dev_worker):
             if w is not None:
                 if hasattr(w, "stop"):
                     w.stop()
-                w.wait(5000)
+                w.wait(60000)
         super().closeEvent(e)
 
 
